@@ -4,8 +4,20 @@ declare(strict_types=1);
 
 namespace Oniva\GraphQL\Service;
 
+use GraphQL\Executor\Values;
+use GraphQL\Language\AST\DirectiveNode;
+use GraphQL\Language\AST\DocumentNode;
+use GraphQL\Language\AST\EnumTypeDefinitionNode;
+use GraphQL\Language\AST\FieldDefinitionNode;
+use GraphQL\Language\AST\InterfaceTypeDefinitionNode;
+use GraphQL\Language\AST\Node;
+use GraphQL\Language\AST\ObjectTypeDefinitionNode;
+use GraphQL\Language\AST\ScalarTypeDefinitionNode;
 use GraphQL\Language\Parser;
+use GraphQL\Type\Definition\FieldDefinition;
+use GraphQL\Type\Definition\ObjectType;
 use GraphQL\Type\Schema;
+use GraphQL\Utils\AST;
 use GraphQL\Utils\BuildSchema;
 use GraphQLTools\Generate\ConcatenateTypeDefs;
 use GraphQLTools\GraphQLTools;
@@ -17,6 +29,7 @@ use Neos\Flow\Annotations as Flow;
 use Neos\Flow\ObjectManagement\ObjectManagerInterface;
 use Neos\Utility\Files;
 use Neos\Utility\PositionalArraySorter;
+use Oniva\GraphQL\Directive\CostDirective;
 use Oniva\GraphQL\Resolvers;
 use Oniva\GraphQL\SchemaEnvelopeInterface;
 use Oniva\GraphQL\Transform\FlowErrorTransform;
@@ -53,6 +66,15 @@ class SchemaService
      */
     protected $firstLevelCache = [];
 
+    /**
+     * Result-only transforms (e.g. FlowErrorTransform) applied directly to
+     * ExecutionResult in GraphQLController instead of cloning the schema via
+     * GraphQLTools::transformSchema() + DelegateToSchema.
+     *
+     * @var array<string, Transform[]>
+     */
+    protected array $resultTransforms = [];
+
     public function getSchemaForEndpoint(string $endpoint): Schema
     {
         if (isset($this->firstLevelCache[$endpoint])) {
@@ -66,13 +88,21 @@ class SchemaService
         }
 
         if (isset($endpointConfiguration['schemas'])) {
-            $schema = $this->getMergedSchemaFromConfigurations($endpointConfiguration);
+            $schema = $this->getMergedSchemaFromConfigurations($endpointConfiguration, $endpoint);
         } else {
-            $schema = $this->getMergedSchemaFromConfigurations([ 'schemas' => [$endpointConfiguration] ]);
+            $schema = $this->getMergedSchemaFromConfigurations([ 'schemas' => [$endpointConfiguration] ], $endpoint);
         }
 
         $this->firstLevelCache[$endpoint] = $schema;
         return $schema;
+    }
+
+    /**
+     * @return Transform[]
+     */
+    public function getResultTransformsForEndpoint(string $endpoint): array
+    {
+        return $this->resultTransforms[$endpoint] ?? [];
     }
 
     /**
@@ -155,7 +185,7 @@ class SchemaService
      *
      * @return mixed[]
      */
-    protected function getMergedSchemaFromConfigurations(array $configuration): Schema
+    protected function getMergedSchemaFromConfigurations(array $configuration, string $endpoint = ''): Schema
     {
         $schemaConfigurations = (new PositionalArraySorter($configuration['schemas']))->toArray();
 
@@ -204,24 +234,33 @@ class SchemaService
 
         $schema = null;
         if (count($options['typeDefs']) > 0) {
-            $cacheIdentifier = md5(serialize($options['typeDefs']));
+            $cacheIdentifier = md5('v2:' . serialize($options['typeDefs']));
             $document = $this->schemaCache->get($cacheIdentifier);
             if ($document !== false) {
                 $assumeValidSDL = true; // already validated when first cached
             } else {
-                $document = Parser::parse(ConcatenateTypeDefs::invoke($options['typeDefs']));
+                $document = Parser::parse(ConcatenateTypeDefs::invoke($options['typeDefs']), ['noLocation' => true]);
                 $this->schemaCache->set($cacheIdentifier, $document);
                 $assumeValidSDL = false;
             }
 
-            $builtSchema = BuildSchema::buildAST($document, null, ['assumeValidSDL' => $assumeValidSDL]);
-            $schema = GraphQLTools::addResolveFunctionsToSchema([
-                'schema' => $builtSchema,
-                'resolvers' => $options['resolvers'],
-                'resolverValidationOptions' => $options['resolverValidationOptions'],
-            ]);
-            if (! empty($options['schemaDirectives'])) {
-                SchemaDirectiveVisitor::visitSchemaDirectives($schema, $options['schemaDirectives']);
+            if (count($executableSchemas) === 0 && $this->canUseLazySchemaBuild($options['schemaDirectives'])) {
+                $schema = $this->buildLazyExecutableSchema(
+                    $document,
+                    $options['resolvers'],
+                    $options['schemaDirectives'],
+                    $assumeValidSDL
+                );
+            } else {
+                $builtSchema = BuildSchema::buildAST($document, null, ['assumeValidSDL' => $assumeValidSDL]);
+                $schema = GraphQLTools::addResolveFunctionsToSchema([
+                    'schema' => $builtSchema,
+                    'resolvers' => $options['resolvers'],
+                    'resolverValidationOptions' => $options['resolverValidationOptions'],
+                ]);
+                if (! empty($options['schemaDirectives'])) {
+                    SchemaDirectiveVisitor::visitSchemaDirectives($schema, $options['schemaDirectives']);
+                }
             }
         }
 
@@ -243,6 +282,260 @@ class SchemaService
             }
         }
 
+        if ($this->areAllResultOnlyTransforms($transforms)) {
+            $this->resultTransforms[$endpoint] = $transforms;
+            return $schema;
+        }
+
+        $this->resultTransforms[$endpoint] = [];
         return GraphQLTools::transformSchema($schema, $transforms);
+    }
+
+    /**
+     * @param Transform[] $transforms
+     */
+    protected function areAllResultOnlyTransforms(array $transforms): bool
+    {
+        foreach ($transforms as $transform) {
+            if (is_callable([$transform, 'transformSchema']) || is_callable([$transform, 'transformRequest'])) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @param array<string, SchemaDirectiveVisitor> $schemaDirectives
+     */
+    protected function canUseLazySchemaBuild(array $schemaDirectives): bool
+    {
+        foreach ($schemaDirectives as $visitor) {
+            if ($visitor::implementsVisitorMethod('visitSchema')) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Builds an executable Schema lazily via BuildSchema::buildAST() decorators
+     * so only types and fields actually touched by a request are materialized.
+     *
+     * @param array<string, mixed> $resolvers
+     * @param array<string, SchemaDirectiveVisitor> $schemaDirectives
+     */
+    protected function buildLazyExecutableSchema(
+        DocumentNode $document,
+        array $resolvers,
+        array $schemaDirectives,
+        bool $assumeValidSDL
+    ): Schema {
+        /** @var array<string, array<string, bool>> $capabilities */
+        $capabilities = [];
+        foreach ($schemaDirectives as $directiveName => $visitor) {
+            $capabilities[$directiveName] = [
+                'visitObject' => $visitor::implementsVisitorMethod('visitObject'),
+                'visitFieldDefinition' => $visitor::implementsVisitorMethod('visitFieldDefinition'),
+                'visitArgumentDefinition' => $visitor::implementsVisitorMethod('visitArgumentDefinition'),
+            ];
+        }
+
+        /** @var Schema|null $schemaRef */
+        $schemaRef = null;
+
+        $instantiateVisitor = static function (
+            string $directiveName,
+            DirectiveNode $directiveNode,
+            mixed $visitedType
+        ) use ($schemaDirectives, &$schemaRef): SchemaDirectiveVisitor {
+            $visitorTemplate = $schemaDirectives[$directiveName];
+            $decl = $schemaRef?->getDirective($directiveName);
+            if ($decl !== null) {
+                $args = Values::getArgumentValues($decl, $directiveNode);
+            } else {
+                $args = [];
+                foreach ($directiveNode->arguments as $arg) {
+                    $args[$arg->name->value] = AST::valueFromASTUntyped($arg->value);
+                }
+            }
+
+            $visitor = clone $visitorTemplate;
+            $config = [
+                'name' => $directiveName,
+                'args' => $args,
+                'visitedType' => $visitedType,
+                'context' => [],
+            ];
+            if ($schemaRef !== null) {
+                $config['schema'] = $schemaRef;
+                $visitor->init($config);
+            } else {
+                $visitor->name = $directiveName;
+                $visitor->args = $args;
+                $visitor->visitedType = $visitedType;
+                $visitor->context = [];
+            }
+
+            return $visitor;
+        };
+
+        $fieldConfigDecorator = static function (array $fieldConfig, FieldDefinitionNode $fieldNode, object $parentNode) use ($resolvers): array {
+            $typeName = $parentNode->name->value;
+            $fieldName = $fieldNode->name->value;
+            $typeResolvers = $resolvers[$typeName] ?? null;
+
+            if (is_array($typeResolvers) && isset($typeResolvers[$fieldName])) {
+                $fieldResolve = $typeResolvers[$fieldName];
+                if (is_callable($fieldResolve)) {
+                    $fieldConfig['resolve'] = $fieldResolve;
+                } elseif (is_array($fieldResolve)) {
+                    foreach ($fieldResolve as $prop => $val) {
+                        $fieldConfig[$prop] = $val;
+                    }
+                }
+            }
+
+            return $fieldConfig;
+        };
+
+        $typeConfigDecorator = static function (array $typeConfig, Node $typeDefNode) use (
+            $resolvers,
+            $schemaDirectives,
+            $capabilities,
+            $instantiateVisitor
+        ): array {
+            $typeName = $typeDefNode->getName()->value;
+            $typeResolvers = $resolvers[$typeName] ?? null;
+
+            if (is_array($typeResolvers)) {
+                foreach ($typeResolvers as $fieldName => $resolverFn) {
+                    if (str_starts_with((string)$fieldName, '__')) {
+                        $typeConfig[substr((string)$fieldName, 2)] = $resolverFn;
+                        continue;
+                    }
+
+                    if ($typeDefNode instanceof ScalarTypeDefinitionNode) {
+                        if (in_array($fieldName, ['serialize', 'parseValue', 'parseLiteral'], true)) {
+                            $typeConfig[$fieldName] = $resolverFn;
+                        }
+                        continue;
+                    }
+
+                    if ($typeDefNode instanceof EnumTypeDefinitionNode && isset($typeConfig['values'][$fieldName])) {
+                        $typeConfig['values'][$fieldName]['value'] = $resolverFn;
+                    }
+                }
+            }
+
+            if ($schemaDirectives === []) {
+                return $typeConfig;
+            }
+
+            if ($typeDefNode instanceof ObjectTypeDefinitionNode || $typeDefNode instanceof InterfaceTypeDefinitionNode) {
+                // Collect object-level directives on this type
+                $objectDirectiveNodes = [];
+                if ($typeDefNode instanceof ObjectTypeDefinitionNode && $typeDefNode->directives !== null) {
+                    foreach ($typeDefNode->directives as $directiveNode) {
+                        $directiveName = $directiveNode->name->value;
+                        if (isset($schemaDirectives[$directiveName]) && $capabilities[$directiveName]['visitObject']) {
+                            $objectDirectiveNodes[] = $directiveNode;
+                            // Populate CostDirective's objectComplexityMap immediately when the type is referenced,
+                            // without materializing its fields.
+                            if ($schemaDirectives[$directiveName] instanceof CostDirective) {
+                                $stub = new ObjectType(['name' => $typeName, 'fields' => []]);
+                                $visitor = $instantiateVisitor($directiveName, $directiveNode, $stub);
+                                $visitor->visitObject($stub);
+                            }
+                        }
+                    }
+                }
+
+                $originalFieldsThunk = $typeConfig['fields'];
+                $typeConfig['fields'] = static function () use (
+                    $originalFieldsThunk,
+                    $typeDefNode,
+                    $typeName,
+                    $objectDirectiveNodes,
+                    $schemaDirectives,
+                    $capabilities,
+                    $instantiateVisitor
+                ): array {
+                    $fieldConfigs = is_callable($originalFieldsThunk) ? $originalFieldsThunk() : $originalFieldsThunk;
+                    $fieldDefs = [];
+                    foreach ($fieldConfigs as $fieldName => $fieldConfig) {
+                        if ($fieldConfig instanceof FieldDefinition) {
+                            $fieldDefs[$fieldName] = $fieldConfig;
+                        } else {
+                            $fieldConfig['name'] = $fieldName;
+                            $fieldDefs[$fieldName] = new FieldDefinition($fieldConfig);
+                        }
+                    }
+
+                    $proxyObject = null;
+                    if ($objectDirectiveNodes !== []) {
+                        $proxyObject = new ObjectType([
+                            'name' => $typeName,
+                            'fields' => $fieldDefs,
+                            'astNode' => $typeDefNode instanceof ObjectTypeDefinitionNode ? $typeDefNode : null,
+                        ]);
+
+                        foreach ($objectDirectiveNodes as $directiveNode) {
+                            $directiveName = $directiveNode->name->value;
+                            if ($schemaDirectives[$directiveName] instanceof CostDirective) {
+                                continue;
+                            }
+                            $visitor = $instantiateVisitor($directiveName, $directiveNode, $proxyObject);
+                            $visitor->visitObject($proxyObject);
+                        }
+                    }
+
+                    foreach ($fieldDefs as $fieldDef) {
+                        $fieldAstDirectives = $fieldDef->astNode?->directives;
+                        if ($fieldAstDirectives !== null) {
+                            foreach ($fieldAstDirectives as $directiveNode) {
+                                $directiveName = $directiveNode->name->value;
+                                if (!isset($schemaDirectives[$directiveName]) || !$capabilities[$directiveName]['visitFieldDefinition']) {
+                                    continue;
+                                }
+                                $visitor = $instantiateVisitor($directiveName, $directiveNode, $fieldDef);
+                                $visitor->visitFieldDefinition($fieldDef, ['objectType' => $proxyObject]);
+                            }
+                        }
+
+                        if ($fieldDef->args !== []) {
+                            foreach ($fieldDef->args as $arg) {
+                                $argAstDirectives = $arg->astNode?->directives;
+                                if ($argAstDirectives === null) {
+                                    continue;
+                                }
+                                foreach ($argAstDirectives as $directiveNode) {
+                                    $directiveName = $directiveNode->name->value;
+                                    if (!isset($schemaDirectives[$directiveName]) || !$capabilities[$directiveName]['visitArgumentDefinition']) {
+                                        continue;
+                                    }
+                                    $visitor = $instantiateVisitor($directiveName, $directiveNode, $arg);
+                                    $visitor->visitArgumentDefinition($arg, ['field' => $fieldDef, 'objectType' => $proxyObject]);
+                                }
+                            }
+                        }
+                    }
+
+                    return $fieldDefs;
+                };
+            }
+
+            return $typeConfig;
+        };
+
+        $schemaRef = BuildSchema::buildAST(
+            $document,
+            $typeConfigDecorator,
+            ['assumeValidSDL' => $assumeValidSDL],
+            $fieldConfigDecorator
+        );
+
+        return $schemaRef;
     }
 }

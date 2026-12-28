@@ -11,6 +11,7 @@ use GraphQL\Language\Parser;
 use GraphQL\Language\Source;
 use GraphQL\Validator\DocumentValidator;
 use GraphQL\Validator\Rules\QueryComplexity;
+use GraphQLTools\Transforms\Transforms;
 use Neos\Cache\Frontend\FrontendInterface;
 use Neos\Flow\Annotations as Flow;
 use Neos\Flow\Mvc\Controller\ActionController;
@@ -199,6 +200,27 @@ class GraphQLController extends ActionController
             null,
             $validationRules
         );
+
+        $resultTransforms = $this->schemaService->getResultTransformsForEndpoint($endpoint);
+        if ($resultTransforms !== []) {
+            $result = Transforms::applyResultTransform($result, $resultTransforms);
+            // Match legacy GraphQLTools\Stitching\Errors::checkResultAndHandleErrors behavior:
+            // subfield errors under a non-null root field (e.g. @viewerAuth on viewer.eventTeasers)
+            // were previously swallowed after FlowErrorTransform logged any non-GraphQL exceptions.
+            if ($result->errors !== [] && is_array($result->data)) {
+                $result->errors = array_values(array_filter(
+                    $result->errors,
+                    static function (\GraphQL\Error\Error $error) use ($result): bool {
+                        $path = $error->getPath();
+                        if ($path === null || count($path) <= 1) {
+                            return true;
+                        }
+                        $rootKey = $path[0];
+                        return !array_key_exists($rootKey, $result->data) || $result->data[$rootKey] === null;
+                    }
+                ));
+            }
+        }
 
         $this->response->setContentType('application/json');
         return json_encode($result->toArray());
