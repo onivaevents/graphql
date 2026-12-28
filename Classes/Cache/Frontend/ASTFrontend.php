@@ -38,9 +38,6 @@ class ASTFrontend extends PhpFrontend
         if (!$this->isValidEntryIdentifier($entryIdentifier)) {
             throw new \InvalidArgumentException('"' . $entryIdentifier . '" is not a valid cache entry identifier.', 1773050051);
         }
-        if (!$this->backend->has($entryIdentifier)) {
-            return false;
-        }
 
         try {
             $data = $this->requireOnce($entryIdentifier);

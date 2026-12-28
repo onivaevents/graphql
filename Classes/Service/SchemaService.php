@@ -4,17 +4,24 @@ declare(strict_types=1);
 
 namespace Oniva\GraphQL\Service;
 
+use Exception;
 use GraphQL\Executor\Values;
+use GraphQL\Language\AST\DirectiveDefinitionNode;
 use GraphQL\Language\AST\DirectiveNode;
 use GraphQL\Language\AST\DocumentNode;
 use GraphQL\Language\AST\EnumTypeDefinitionNode;
 use GraphQL\Language\AST\FieldDefinitionNode;
+use GraphQL\Language\AST\InputObjectTypeDefinitionNode;
 use GraphQL\Language\AST\InterfaceTypeDefinitionNode;
 use GraphQL\Language\AST\Node;
 use GraphQL\Language\AST\ObjectTypeDefinitionNode;
 use GraphQL\Language\AST\ScalarTypeDefinitionNode;
 use GraphQL\Language\Parser;
+use GraphQL\Type\Definition\Directive;
+use GraphQL\Type\Definition\EnumValueDefinition;
 use GraphQL\Type\Definition\FieldDefinition;
+use GraphQL\Type\Definition\InputObjectField;
+use GraphQL\Type\Definition\InputObjectType;
 use GraphQL\Type\Definition\ObjectType;
 use GraphQL\Type\Schema;
 use GraphQL\Utils\AST;
@@ -22,6 +29,7 @@ use GraphQL\Utils\BuildSchema;
 use GraphQLTools\Generate\ConcatenateTypeDefs;
 use GraphQLTools\GraphQLTools;
 use GraphQLTools\SchemaDirectiveVisitor;
+use GraphQLTools\SchemaVisitor;
 use GraphQLTools\Transforms\Transform;
 use InvalidArgumentException;
 use Neos\Cache\Frontend\FrontendInterface;
@@ -236,7 +244,7 @@ class SchemaService
         if (count($options['typeDefs']) > 0) {
             $cacheIdentifier = md5('v2:' . serialize($options['typeDefs']));
             $document = $this->schemaCache->get($cacheIdentifier);
-            if ($document !== false) {
+            if ($document instanceof DocumentNode) {
                 $assumeValidSDL = true; // already validated when first cached
             } else {
                 $document = Parser::parse(ConcatenateTypeDefs::invoke($options['typeDefs']), ['noLocation' => true]);
@@ -244,7 +252,14 @@ class SchemaService
                 $assumeValidSDL = false;
             }
 
-            if (count($executableSchemas) === 0 && $this->canUseLazySchemaBuild($options['schemaDirectives'])) {
+            if (
+                count($executableSchemas) === 0
+                && $this->canUseLazySchemaBuild(
+                    $document,
+                    $options['schemaDirectives'],
+                    $options['resolverValidationOptions']
+                )
+            ) {
                 $schema = $this->buildLazyExecutableSchema(
                     $document,
                     $options['resolvers'],
@@ -306,17 +321,103 @@ class SchemaService
     }
 
     /**
+     * Validates directive visitor implementations against their declared SDL locations
+     * (matching SchemaDirectiveVisitor::getDeclaredDirectives) and returns true only
+     * when all configured directives and resolver validation options are supported by
+     * buildLazyExecutableSchema().
+     *
      * @param array<string, SchemaDirectiveVisitor> $schemaDirectives
+     * @param array<string, mixed> $resolverValidationOptions
      */
-    protected function canUseLazySchemaBuild(array $schemaDirectives): bool
-    {
-        foreach ($schemaDirectives as $visitor) {
-            if ($visitor::implementsVisitorMethod('visitSchema')) {
-                return false;
+    protected function canUseLazySchemaBuild(
+        DocumentNode $document,
+        array $schemaDirectives,
+        array $resolverValidationOptions
+    ): bool {
+        if (($resolverValidationOptions['allowResolversNotInSchema'] ?? true) === false) {
+            return false;
+        }
+        if (!empty($resolverValidationOptions['requireResolversForResolveType'])) {
+            return false;
+        }
+
+        if ($schemaDirectives === []) {
+            return true;
+        }
+
+        $supportedLocations = [
+            'OBJECT' => true,
+            'FIELD_DEFINITION' => true,
+            'ARGUMENT_DEFINITION' => true,
+            'INPUT_FIELD_DEFINITION' => true,
+            'ENUM_VALUE' => true,
+        ];
+        $unsupportedMethods = [
+            'visitSchema',
+            'visitScalar',
+            'visitInterface',
+            'visitUnion',
+            'visitEnum',
+            'visitInputObject',
+        ];
+
+        $canUseLazy = true;
+
+        /** @var array<string, string[]> $declaredLocations */
+        $declaredLocations = [];
+        foreach (Directive::getInternalDirectives() as $directive) {
+            $declaredLocations[$directive->name] = $directive->locations;
+        }
+        foreach ($document->definitions as $definition) {
+            if (!$definition instanceof DirectiveDefinitionNode) {
+                continue;
+            }
+            $locations = [];
+            foreach ($definition->locations as $location) {
+                $locations[] = $location->value;
+            }
+            $declaredLocations[$definition->name->value] = $locations;
+        }
+
+        foreach ($schemaDirectives as $directiveName => $visitor) {
+            foreach ($unsupportedMethods as $method) {
+                if ($visitor::implementsVisitorMethod($method)) {
+                    $canUseLazy = false;
+                }
+            }
+
+            foreach ($declaredLocations[$directiveName] ?? [] as $location) {
+                $visitorMethodName = $this->directiveLocationToVisitorMethodName($location);
+                if (
+                    SchemaVisitor::implementsVisitorMethod($visitorMethodName)
+                    && !$visitor::implementsVisitorMethod($visitorMethodName)
+                ) {
+                    throw new Exception(
+                        'SchemaDirectiveVisitor for @' . $directiveName . ' must implement ' . $visitorMethodName . ' method'
+                    );
+                }
+
+                if (!isset($supportedLocations[$location]) && SchemaVisitor::implementsVisitorMethod($visitorMethodName)) {
+                    $canUseLazy = false;
+                }
             }
         }
 
-        return true;
+        return $canUseLazy;
+    }
+
+    protected function directiveLocationToVisitorMethodName(string $location): string
+    {
+        preg_match_all('/([^_]*)_?/', $location, $matches);
+        $methodName = 'visit';
+        foreach ($matches[1] as $match) {
+            if ($match === '') {
+                continue;
+            }
+            $methodName .= strtoupper($match[0]) . strtolower(substr($match, 1));
+        }
+
+        return $methodName;
     }
 
     /**
@@ -339,6 +440,8 @@ class SchemaService
                 'visitObject' => $visitor::implementsVisitorMethod('visitObject'),
                 'visitFieldDefinition' => $visitor::implementsVisitorMethod('visitFieldDefinition'),
                 'visitArgumentDefinition' => $visitor::implementsVisitorMethod('visitArgumentDefinition'),
+                'visitInputFieldDefinition' => $visitor::implementsVisitorMethod('visitInputFieldDefinition'),
+                'visitEnumValue' => $visitor::implementsVisitorMethod('visitEnumValue'),
             ];
         }
 
@@ -434,19 +537,25 @@ class SchemaService
             }
 
             if ($typeDefNode instanceof ObjectTypeDefinitionNode || $typeDefNode instanceof InterfaceTypeDefinitionNode) {
-                // Collect object-level directives on this type
+                // Collect object-level directives on this type and any type extensions
                 $objectDirectiveNodes = [];
-                if ($typeDefNode instanceof ObjectTypeDefinitionNode && $typeDefNode->directives !== null) {
-                    foreach ($typeDefNode->directives as $directiveNode) {
-                        $directiveName = $directiveNode->name->value;
-                        if (isset($schemaDirectives[$directiveName]) && $capabilities[$directiveName]['visitObject']) {
-                            $objectDirectiveNodes[] = $directiveNode;
-                            // Populate CostDirective's objectComplexityMap immediately when the type is referenced,
-                            // without materializing its fields.
-                            if ($schemaDirectives[$directiveName] instanceof CostDirective) {
-                                $stub = new ObjectType(['name' => $typeName, 'fields' => []]);
-                                $visitor = $instantiateVisitor($directiveName, $directiveNode, $stub);
-                                $visitor->visitObject($stub);
+                if ($typeDefNode instanceof ObjectTypeDefinitionNode) {
+                    $objectNodes = [$typeDefNode, ...($typeConfig['extensionASTNodes'] ?? [])];
+                    foreach ($objectNodes as $objectNode) {
+                        if ($objectNode->directives === null) {
+                            continue;
+                        }
+                        foreach ($objectNode->directives as $directiveNode) {
+                            $directiveName = $directiveNode->name->value;
+                            if (isset($schemaDirectives[$directiveName]) && $capabilities[$directiveName]['visitObject']) {
+                                $objectDirectiveNodes[] = $directiveNode;
+                                // Populate CostDirective's objectComplexityMap immediately when the type is referenced,
+                                // without materializing its fields.
+                                if ($schemaDirectives[$directiveName] instanceof CostDirective) {
+                                    $stub = new ObjectType(['name' => $typeName, 'fields' => []]);
+                                    $visitor = $instantiateVisitor($directiveName, $directiveNode, $stub);
+                                    $visitor->visitObject($stub);
+                                }
                             }
                         }
                     }
@@ -524,6 +633,63 @@ class SchemaService
 
                     return $fieldDefs;
                 };
+            } elseif ($typeDefNode instanceof InputObjectTypeDefinitionNode) {
+                $originalFieldsThunk = $typeConfig['fields'];
+                $typeConfig['fields'] = static function () use (
+                    $originalFieldsThunk,
+                    $typeDefNode,
+                    $typeName,
+                    $schemaDirectives,
+                    $capabilities,
+                    $instantiateVisitor
+                ): array {
+                    $fieldConfigs = is_callable($originalFieldsThunk) ? $originalFieldsThunk() : $originalFieldsThunk;
+                    $proxyInput = null;
+                    foreach ($fieldConfigs as $fieldName => $fieldConfig) {
+                        $astDirectives = $fieldConfig instanceof InputObjectField
+                            ? $fieldConfig->astNode?->directives
+                            : ($fieldConfig['astNode']->directives ?? null);
+                        if ($astDirectives === null) {
+                            continue;
+                        }
+                        foreach ($astDirectives as $directiveNode) {
+                            $directiveName = $directiveNode->name->value;
+                            if (!isset($schemaDirectives[$directiveName]) || !$capabilities[$directiveName]['visitInputFieldDefinition']) {
+                                continue;
+                            }
+                            if (!$fieldConfig instanceof InputObjectField) {
+                                $fieldConfig['name'] = $fieldName;
+                                $fieldConfig = new InputObjectField($fieldConfig);
+                                $fieldConfigs[$fieldName] = $fieldConfig;
+                            }
+                            $proxyInput ??= new InputObjectType([
+                                'name' => $typeName,
+                                'fields' => [],
+                                'astNode' => $typeDefNode,
+                            ]);
+                            $visitor = $instantiateVisitor($directiveName, $directiveNode, $fieldConfig);
+                            $visitor->visitInputFieldDefinition($fieldConfig, ['objectType' => $proxyInput]);
+                        }
+                    }
+
+                    return $fieldConfigs;
+                };
+            } elseif ($typeDefNode instanceof EnumTypeDefinitionNode && isset($typeConfig['values']) && is_array($typeConfig['values'])) {
+                foreach ($typeConfig['values'] as $valueName => $valueConfig) {
+                    $astDirectives = $valueConfig['astNode']->directives ?? null;
+                    if ($astDirectives === null) {
+                        continue;
+                    }
+                    foreach ($astDirectives as $directiveNode) {
+                        $directiveName = $directiveNode->name->value;
+                        if (!isset($schemaDirectives[$directiveName]) || !$capabilities[$directiveName]['visitEnumValue']) {
+                            continue;
+                        }
+                        $enumValueDef = new EnumValueDefinition(['name' => $valueName] + $valueConfig);
+                        $visitor = $instantiateVisitor($directiveName, $directiveNode, $enumValueDef);
+                        $visitor->visitEnumValue($enumValueDef, ['enumType' => $typeName]);
+                    }
+                }
             }
 
             return $typeConfig;

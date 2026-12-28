@@ -74,6 +74,7 @@ class FlowErrorTransformTest extends UnitTestCase
         $result = $this->obj->transformResult($executionResult);
 
         self::assertSame('Internal error (123)', $result->errors[0]->getMessage());
+        self::assertSame('Internal error (123)', $result->toArray()['errors'][0]['message']);
     }
 
     /**
@@ -98,5 +99,6 @@ class FlowErrorTransformTest extends UnitTestCase
         $result = $this->obj->transformResult($executionResult);
 
         self::assertStringContainsString('See also', $result->errors[0]->getMessage());
+        self::assertStringContainsString('See also', $result->toArray()['errors'][0]['message']);
     }
 }
