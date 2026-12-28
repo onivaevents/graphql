@@ -205,7 +205,7 @@ class SchemaService
         $schema = null;
         if (count($options['typeDefs']) > 0) {
             $cacheIdentifier = md5(serialize($options['typeDefs']));
-            $document = $this->schemaCache->has($cacheIdentifier) ? $this->schemaCache->get($cacheIdentifier) : false;
+            $document = $this->schemaCache->get($cacheIdentifier);
             if ($document !== false) {
                 $assumeValidSDL = true; // already validated when first cached
             } else {
