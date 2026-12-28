@@ -52,7 +52,7 @@ class FlowErrorTransform implements Transform
                     $error->getSource(),
                     $error->getPositions(),
                     $error->getPath(),
-                    $previousError
+                    null
                 );
             }
 
