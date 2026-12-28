@@ -8,6 +8,8 @@ use Exception;
 use GraphQL\Error\Error;
 use GraphQL\GraphQL;
 use GraphQL\Language\Parser;
+use GraphQL\Type\Definition\Argument;
+use GraphQL\Type\Definition\EnumType;
 use GraphQL\Type\Definition\EnumValueDefinition;
 use GraphQL\Type\Definition\FieldDefinition;
 use GraphQL\Type\Definition\ObjectType;
@@ -341,6 +343,80 @@ class SchemaServiceTest extends UnitTestCase
 
         $this->expectException(Error::class);
         $service->getSchemaForEndpoint('invalid');
+    }
+
+    /**
+     * @test
+     */
+    public function enumValueDirectiveReturningUnchangedPreservesDefaultValueAndPassesDetails(): void
+    {
+        $capturedDetails = new \ArrayObject();
+        $passthroughDirective = new class ($capturedDetails) extends SchemaDirectiveVisitor {
+            public function __construct(private \ArrayObject $captured)
+            {
+            }
+
+            public function visitFieldDefinition(FieldDefinition $field, array $details): mixed
+            {
+                $this->captured['fieldObjectType'] = $details['objectType'] ?? null;
+                return $field;
+            }
+
+            public function visitArgumentDefinition(Argument $argument, array $details): mixed
+            {
+                $this->captured['argObjectType'] = $details['objectType'] ?? null;
+                return $argument;
+            }
+
+            public function visitEnumValue(EnumValueDefinition $value, array $details): mixed
+            {
+                $this->captured['enumType'] = $details['enumType'] ?? null;
+                return $value;
+            }
+        };
+
+        $sdl = <<<'GRAPHQL'
+            directive @d on FIELD_DEFINITION | ARGUMENT_DEFINITION | ENUM_VALUE
+
+            enum E {
+                A @d
+                B
+            }
+
+            type Query {
+                echo(e: E @d): E @d
+            }
+        GRAPHQL;
+
+        $receivedArg = null;
+        $service = $this->createSchemaService([]);
+        $document = Parser::parse($sdl, ['noLocation' => true]);
+
+        $schema = $this->callProtected($service, 'buildLazyExecutableSchema', [
+            $document,
+            [
+                'Query' => [
+                    'echo' => static function ($_, array $args) use (&$receivedArg) {
+                        $receivedArg = $args['e'];
+                        return $args['e'];
+                    },
+                ],
+            ],
+            ['d' => $passthroughDirective],
+            false,
+        ]);
+
+        $result = GraphQL::executeQuery($schema, '{ echo(e: A) }')->toArray();
+
+        self::assertArrayNotHasKey('errors', $result);
+        self::assertSame('A', $receivedArg);
+        self::assertSame('A', $result['data']['echo']);
+        self::assertInstanceOf(ObjectType::class, $capturedDetails['fieldObjectType']);
+        self::assertSame('Query', $capturedDetails['fieldObjectType']->name);
+        self::assertInstanceOf(ObjectType::class, $capturedDetails['argObjectType']);
+        self::assertSame('Query', $capturedDetails['argObjectType']->name);
+        self::assertInstanceOf(EnumType::class, $capturedDetails['enumType']);
+        self::assertSame('E', $capturedDetails['enumType']->name);
     }
 
     /**

@@ -20,10 +20,12 @@ use GraphQL\Language\Parser;
 use GraphQL\Language\VisitorRemoveNode;
 use GraphQL\Type\Definition\Argument;
 use GraphQL\Type\Definition\Directive;
+use GraphQL\Type\Definition\EnumType;
 use GraphQL\Type\Definition\EnumValueDefinition;
 use GraphQL\Type\Definition\FieldDefinition;
 use GraphQL\Type\Definition\InputObjectField;
 use GraphQL\Type\Definition\InputObjectType;
+use GraphQL\Type\Definition\InterfaceType;
 use GraphQL\Type\Definition\ObjectType;
 use GraphQL\Type\Schema;
 use GraphQL\Utils\AST;
@@ -588,25 +590,39 @@ class SchemaService
                     }
 
                     $proxyObject = null;
-                    if ($objectDirectiveNodes !== []) {
-                        $proxyObject = new ObjectType([
+                    $getProxyParent = static function () use (&$proxyObject, &$fieldDefs, $typeDefNode, $typeName): ObjectType|InterfaceType {
+                        if ($proxyObject !== null) {
+                            return $proxyObject;
+                        }
+                        if ($typeDefNode instanceof InterfaceTypeDefinitionNode) {
+                            return $proxyObject = new InterfaceType([
+                                'name' => $typeName,
+                                'fields' => $fieldDefs,
+                                'astNode' => $typeDefNode,
+                            ]);
+                        }
+                        return $proxyObject = new ObjectType([
                             'name' => $typeName,
                             'fields' => $fieldDefs,
                             'astNode' => $typeDefNode instanceof ObjectTypeDefinitionNode ? $typeDefNode : null,
                         ]);
+                    };
 
+                    if ($objectDirectiveNodes !== []) {
+                        $parentObj = $getProxyParent();
                         foreach ($objectDirectiveNodes as $directiveNode) {
                             $directiveName = $directiveNode->name->value;
                             if ($schemaDirectives[$directiveName] instanceof CostDirective) {
                                 continue;
                             }
-                            $visitor = $instantiateVisitor($directiveName, $directiveNode, $proxyObject);
-                            $visited = $visitor->visitObject($proxyObject);
+                            $visitor = $instantiateVisitor($directiveName, $directiveNode, $parentObj);
+                            $visited = $visitor->visitObject($parentObj);
                             if ($visited === false || $visited instanceof VisitorRemoveNode) {
                                 return [];
                             }
-                            if ($visited instanceof ObjectType && $visited !== $proxyObject) {
+                            if ($visited instanceof ObjectType && $visited !== $parentObj) {
                                 $proxyObject = $visited;
+                                $parentObj = $visited;
                                 $fieldDefs = $proxyObject->getFields();
                             }
                         }
@@ -623,7 +639,7 @@ class SchemaService
                                     continue;
                                 }
                                 $visitor = $instantiateVisitor($directiveName, $directiveNode, $fieldDef);
-                                $visited = $visitor->visitFieldDefinition($fieldDef, ['objectType' => $proxyObject]);
+                                $visited = $visitor->visitFieldDefinition($fieldDef, ['objectType' => $getProxyParent()]);
                                 if ($visited === false || $visited instanceof VisitorRemoveNode) {
                                     unset($fieldDefs[$fieldName]);
                                     $removed = true;
@@ -652,7 +668,7 @@ class SchemaService
                                             continue;
                                         }
                                         $visitor = $instantiateVisitor($directiveName, $directiveNode, $arg);
-                                        $visited = $visitor->visitArgumentDefinition($arg, ['field' => $fieldDef, 'objectType' => $proxyObject]);
+                                        $visited = $visitor->visitArgumentDefinition($arg, ['field' => $fieldDef, 'objectType' => $getProxyParent()]);
                                         if ($visited === false || $visited instanceof VisitorRemoveNode) {
                                             $argRemoved = true;
                                             break;
@@ -723,6 +739,7 @@ class SchemaService
                     return $fieldConfigs;
                 };
             } elseif ($typeDefNode instanceof EnumTypeDefinitionNode && isset($typeConfig['values']) && is_array($typeConfig['values'])) {
+                $proxyEnum = null;
                 foreach (array_keys($typeConfig['values']) as $valueName) {
                     $valueConfig = $typeConfig['values'][$valueName];
                     $astDirectives = $valueConfig['astNode']->directives ?? null;
@@ -735,9 +752,14 @@ class SchemaService
                         if (!isset($schemaDirectives[$directiveName]) || !$capabilities[$directiveName]['visitEnumValue']) {
                             continue;
                         }
-                        $enumValueDef ??= new EnumValueDefinition(['name' => $valueName] + $valueConfig);
+                        $enumValueDef ??= new EnumValueDefinition(['name' => $valueName] + $valueConfig + ['value' => $valueName]);
+                        $proxyEnum ??= new EnumType([
+                            'name' => $typeName,
+                            'values' => $typeConfig['values'],
+                            'astNode' => $typeDefNode,
+                        ]);
                         $visitor = $instantiateVisitor($directiveName, $directiveNode, $enumValueDef);
-                        $visited = $visitor->visitEnumValue($enumValueDef, ['enumType' => $typeName]);
+                        $visited = $visitor->visitEnumValue($enumValueDef, ['enumType' => $proxyEnum]);
                         if ($visited === false || $visited instanceof VisitorRemoveNode) {
                             unset($typeConfig['values'][$valueName]);
                             break;
