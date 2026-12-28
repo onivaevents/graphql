@@ -452,6 +452,14 @@ class SchemaService
             ];
         }
 
+        /** @var array<string, DirectiveDefinitionNode> $directiveDefsByName */
+        $directiveDefsByName = [];
+        foreach ($document->definitions as $definition) {
+            if ($definition instanceof DirectiveDefinitionNode) {
+                $directiveDefsByName[$definition->name->value] = $definition;
+            }
+        }
+
         /** @var Schema|null $schemaRef */
         $schemaRef = null;
 
@@ -459,13 +467,20 @@ class SchemaService
             string $directiveName,
             DirectiveNode $directiveNode,
             mixed $visitedType
-        ) use ($schemaDirectives, &$schemaRef): SchemaDirectiveVisitor {
+        ) use ($schemaDirectives, $directiveDefsByName, &$schemaRef): SchemaDirectiveVisitor {
             $visitorTemplate = $schemaDirectives[$directiveName];
             $decl = $schemaRef?->getDirective($directiveName);
             if ($decl !== null) {
                 $args = Values::getArgumentValues($decl, $directiveNode);
             } else {
                 $args = [];
+                if (isset($directiveDefsByName[$directiveName])) {
+                    foreach ($directiveDefsByName[$directiveName]->arguments as $argDef) {
+                        if ($argDef->defaultValue !== null) {
+                            $args[$argDef->name->value] = AST::valueFromASTUntyped($argDef->defaultValue);
+                        }
+                    }
+                }
                 foreach ($directiveNode->arguments as $arg) {
                     $args[$arg->name->value] = AST::valueFromASTUntyped($arg->value);
                 }
@@ -747,6 +762,7 @@ class SchemaService
                         continue;
                     }
                     $enumValueDef = null;
+                    $enumRemoved = false;
                     foreach ($astDirectives as $directiveNode) {
                         $directiveName = $directiveNode->name->value;
                         if (!isset($schemaDirectives[$directiveName]) || !$capabilities[$directiveName]['visitEnumValue']) {
@@ -762,17 +778,20 @@ class SchemaService
                         $visited = $visitor->visitEnumValue($enumValueDef, ['enumType' => $proxyEnum]);
                         if ($visited === false || $visited instanceof VisitorRemoveNode) {
                             unset($typeConfig['values'][$valueName]);
+                            $enumRemoved = true;
                             break;
                         }
                         if ($visited instanceof EnumValueDefinition) {
                             $enumValueDef = $visited;
-                            $typeConfig['values'][$valueName] = [
-                                'value' => $visited->value,
-                                'description' => $visited->description,
-                                'deprecationReason' => $visited->deprecationReason,
-                                'astNode' => $visited->astNode,
-                            ];
                         }
+                    }
+                    if (!$enumRemoved && $enumValueDef !== null) {
+                        $typeConfig['values'][$valueName] = [
+                            'value' => $enumValueDef->value,
+                            'description' => $enumValueDef->description,
+                            'deprecationReason' => $enumValueDef->deprecationReason,
+                            'astNode' => $enumValueDef->astNode,
+                        ];
                     }
                 }
             }

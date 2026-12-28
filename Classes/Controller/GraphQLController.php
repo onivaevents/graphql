@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Oniva\GraphQL\Controller;
 
 use GraphQL\Error\SyntaxError;
+use GraphQL\Executor\ExecutionResult;
 use GraphQL\GraphQL;
 use GraphQL\Language\AST\DocumentNode;
 use GraphQL\Language\Parser;
@@ -201,46 +202,55 @@ class GraphQLController extends ActionController
             $validationRules
         );
 
-        $resultTransforms = $this->schemaService->getResultTransformsForEndpoint($endpoint);
-        if ($resultTransforms !== []) {
-            $result = Transforms::applyResultTransform($result, $resultTransforms);
-            // Match legacy GraphQLTools\Stitching\Errors::checkResultAndHandleErrors behavior:
-            // subfield errors under a non-null associative-array root field were previously swallowed
-            // after FlowErrorTransform logged any non-GraphQL exceptions. Root lists keep their errors.
-            if ($result->errors !== [] && is_array($result->data)) {
-                $droppedErrors = [];
-                $result->errors = array_values(array_filter(
-                    $result->errors,
-                    static function (\GraphQL\Error\Error $error) use ($result, &$droppedErrors): bool {
-                        $path = $error->getPath();
-                        if ($path === null || count($path) <= 1) {
-                            return true;
-                        }
-                        $rootKey = $path[0];
-                        if (!array_key_exists($rootKey, $result->data) || $result->data[$rootKey] === null) {
-                            return true;
-                        }
-                        if (!is_array($result->data[$rootKey]) || array_is_list($result->data[$rootKey])) {
-                            return true;
-                        }
-                        $droppedErrors[] = [
-                            'message' => $error->getMessage(),
-                            'path' => $path,
-                        ];
-                        return false;
-                    }
-                ));
-                if ($droppedErrors !== []) {
-                    $this->requestLogger->info('Dropped subfield GraphQL errors under non-null root object', [
-                        'endpoint' => $endpoint,
-                        'errors' => $droppedErrors,
-                    ]);
-                }
-            }
-        }
+        $result = $this->applyResultTransforms($result, $endpoint);
 
         $this->response->setContentType('application/json');
         return json_encode($result->toArray());
+    }
+
+    protected function applyResultTransforms(ExecutionResult $result, string $endpoint): ExecutionResult
+    {
+        $resultTransforms = $this->schemaService->getResultTransformsForEndpoint($endpoint);
+        if ($resultTransforms === []) {
+            return $result;
+        }
+
+        $result = Transforms::applyResultTransform($result, $resultTransforms);
+        // Match legacy GraphQLTools\Stitching\Errors::checkResultAndHandleErrors behavior:
+        // subfield errors under a non-null associative-array root field were previously swallowed
+        // after FlowErrorTransform logged any non-GraphQL exceptions. Root lists keep their errors.
+        if ($result->errors !== [] && is_array($result->data)) {
+            $droppedErrors = [];
+            $result->errors = array_values(array_filter(
+                $result->errors,
+                static function (\GraphQL\Error\Error $error) use ($result, &$droppedErrors): bool {
+                    $path = $error->getPath();
+                    if ($path === null || count($path) <= 1) {
+                        return true;
+                    }
+                    $rootKey = $path[0];
+                    if (!array_key_exists($rootKey, $result->data) || $result->data[$rootKey] === null) {
+                        return true;
+                    }
+                    if (!is_array($result->data[$rootKey]) || array_is_list($result->data[$rootKey])) {
+                        return true;
+                    }
+                    $droppedErrors[] = [
+                        'message' => $error->getMessage(),
+                        'path' => $path,
+                    ];
+                    return false;
+                }
+            ));
+            if ($droppedErrors !== []) {
+                $this->requestLogger->info('Dropped subfield GraphQL errors under non-null root object', [
+                    'endpoint' => $endpoint,
+                    'errors' => $droppedErrors,
+                ]);
+            }
+        }
+
+        return $result;
     }
 
     protected function filterCachableRules(array $validationRules, bool $cachable): array

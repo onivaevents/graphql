@@ -422,6 +422,53 @@ class SchemaServiceTest extends UnitTestCase
     /**
      * @test
      */
+    public function enumValueInPlaceMutationAndDirectiveDefaultsAreApplied(): void
+    {
+        $mutatingDirective = new class () extends SchemaDirectiveVisitor {
+            public function visitEnumValue(EnumValueDefinition $value, array $details): mixed
+            {
+                $value->value = $this->args['mapped'] ?? 'MISSING_DEFAULT';
+                return null;
+            }
+        };
+
+        $sdl = <<<'GRAPHQL'
+            directive @map(mapped: String = "DEFAULT_MAPPED") on ENUM_VALUE
+
+            enum E {
+                A @map
+                B @map(mapped: "CUSTOM_MAPPED")
+            }
+
+            type Query {
+                echo(e: E): String
+            }
+        GRAPHQL;
+
+        $service = $this->createSchemaService([]);
+        $document = Parser::parse($sdl, ['noLocation' => true]);
+
+        $schema = $this->callProtected($service, 'buildLazyExecutableSchema', [
+            $document,
+            [
+                'Query' => [
+                    'echo' => static fn ($_, array $args): string => (string)$args['e'],
+                ],
+            ],
+            ['map' => $mutatingDirective],
+            false,
+        ]);
+
+        $resA = GraphQL::executeQuery($schema, '{ echo(e: A) }')->toArray();
+        $resB = GraphQL::executeQuery($schema, '{ echo(e: B) }')->toArray();
+
+        self::assertSame('DEFAULT_MAPPED', $resA['data']['echo']);
+        self::assertSame('CUSTOM_MAPPED', $resB['data']['echo']);
+    }
+
+    /**
+     * @test
+     */
     public function resultOnlyTransformsAreDetectedCorrectly(): void
     {
         $service = $this->createSchemaService([]);
