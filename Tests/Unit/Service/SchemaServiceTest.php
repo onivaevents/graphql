@@ -8,16 +8,17 @@ use Exception;
 use GraphQL\Error\Error;
 use GraphQL\GraphQL;
 use GraphQL\Language\Parser;
+use GraphQL\Type\Definition\EnumValueDefinition;
 use GraphQL\Type\Definition\FieldDefinition;
 use GraphQL\Type\Definition\ObjectType;
 use GraphQL\Type\Definition\ScalarType;
+use GraphQL\Type\Definition\Type;
 use GraphQL\Validator\Rules\QueryComplexity;
 use GraphQLTools\SchemaDirectiveVisitor;
+use GraphQLTools\SchemaVisitor;
 use Neos\Cache\Frontend\FrontendInterface;
 use Neos\Flow\Tests\UnitTestCase;
-use Oniva\GraphQL\Directive\CachedDirective;
 use Oniva\GraphQL\Directive\CostDirective;
-use Oniva\GraphQL\ResolveCacheInterface;
 use Oniva\GraphQL\Service\DefaultFieldResolver;
 use Oniva\GraphQL\Service\SchemaService;
 use Oniva\GraphQL\Transform\FlowErrorTransform;
@@ -226,31 +227,55 @@ class SchemaServiceTest extends UnitTestCase
     /**
      * @test
      */
-    public function cachedDirectiveUsesUnaliasedPathForCacheKey(): void
+    public function lazySchemaRespectsDirectiveRemovalsAndReplacements(): void
     {
-        $storage = [];
-        $cache = $this->createMock(ResolveCacheInterface::class);
-        $cache->method('has')->willReturnCallback(static function (string $id) use (&$storage): bool {
-            return array_key_exists($id, $storage);
-        });
-        $cache->method('get')->willReturnCallback(static function (string $id) use (&$storage) {
-            return $storage[$id] ?? false;
-        });
-        $cache->method('set')->willReturnCallback(static function (string $id, $val) use (&$storage): void {
-            $storage[$id] = $val;
-        });
+        $removeDirective = new class () extends SchemaDirectiveVisitor {
+            public function visitFieldDefinition(FieldDefinition $field, array $details): mixed
+            {
+                return SchemaVisitor::removeNode();
+            }
 
-        $cachedDirective = new CachedDirective();
-        $this->inject($cachedDirective, 'cache', $cache);
+            public function visitEnumValue(EnumValueDefinition $value, array $details): mixed
+            {
+                return SchemaVisitor::removeNode();
+            }
+        };
+
+        $replaceDirective = new class () extends SchemaDirectiveVisitor {
+            public function visitFieldDefinition(FieldDefinition $field, array $details): mixed
+            {
+                return new FieldDefinition([
+                    'name' => $field->name,
+                    'type' => Type::string(),
+                    'resolve' => static fn () => 'REDACTED',
+                ]);
+            }
+
+            public function visitEnumValue(EnumValueDefinition $value, array $details): mixed
+            {
+                return new EnumValueDefinition([
+                    'name' => $value->name,
+                    'value' => 'MODIFIED_VALUE',
+                ]);
+            }
+        };
 
         $sdl = <<<'GRAPHQL'
-            directive @cached(maxAge: Int = 60, tags: [String!] = []) on FIELD_DEFINITION
+            directive @remove on FIELD_DEFINITION | ENUM_VALUE
+            directive @replace on FIELD_DEFINITION | ENUM_VALUE
+
+            enum Status {
+                ACTIVE @replace
+                HIDDEN @remove
+            }
+
             type Query {
-                app: String @cached(maxAge: 60)
+                secret: String @remove
+                redacted: String @replace
+                status: Status
             }
         GRAPHQL;
 
-        $calls = 0;
         $service = $this->createSchemaService([]);
         $document = Parser::parse($sdl, ['noLocation' => true]);
 
@@ -258,22 +283,64 @@ class SchemaServiceTest extends UnitTestCase
             $document,
             [
                 'Query' => [
-                    'app' => static function () use (&$calls): string {
-                        return 'value-' . (++$calls);
-                    },
+                    'secret' => static fn () => 'SECRET',
+                    'redacted' => static fn () => 'ORIGINAL',
+                    'status' => static fn () => 'MODIFIED_VALUE',
                 ],
             ],
-            ['cached' => $cachedDirective],
+            [
+                'remove' => $removeDirective,
+                'replace' => $replaceDirective,
+            ],
             false,
         ]);
 
-        $first = GraphQL::executeQuery($schema, '{ app }')->toArray();
-        $aliased = GraphQL::executeQuery($schema, '{ foo: app }')->toArray();
+        $removedResult = GraphQL::executeQuery($schema, '{ secret }')->toArray();
+        self::assertStringContainsString('Cannot query field "secret"', $removedResult['errors'][0]['message']);
 
-        self::assertSame('value-1', $first['data']['app']);
-        self::assertSame('value-1', $aliased['data']['foo']);
-        self::assertSame(1, $calls);
-        self::assertCount(1, $storage);
+        $replacedResult = GraphQL::executeQuery($schema, '{ redacted status }')->toArray();
+        self::assertSame('REDACTED', $replacedResult['data']['redacted']);
+        self::assertSame('ACTIVE', $replacedResult['data']['status']);
+
+        $enumType = $schema->getType('Status');
+        self::assertNull($enumType->getValue('HIDDEN'));
+        self::assertSame('MODIFIED_VALUE', $enumType->getValue('ACTIVE')->value);
+    }
+
+    /**
+     * @test
+     */
+    public function invalidSdlIsNotCached(): void
+    {
+        $cache = $this->createMock(FrontendInterface::class);
+        $cache->method('get')->willReturn(false);
+        $cache->expects(self::never())->method('set');
+
+        $resolvers = $this->createMock(\Oniva\GraphQL\Resolvers::class);
+        $resolvers->method('toArray')->willReturn([]);
+
+        $service = new class ($resolvers) extends SchemaService {
+            public function __construct(private \Oniva\GraphQL\Resolvers $mockResolvers)
+            {
+            }
+
+            protected function getSchemaFromConfiguration(array $configuration): array
+            {
+                return [
+                    'typeDefs' => $configuration['typeDefs'],
+                    'resolvers' => $this->mockResolvers,
+                ];
+            }
+        };
+        $this->inject($service, 'schemaCache', $cache);
+        $this->inject($service, 'endpoints', [
+            'invalid' => [
+                'typeDefs' => 'type Query { a: String } type Query { b: String }',
+            ],
+        ]);
+
+        $this->expectException(Error::class);
+        $service->getSchemaForEndpoint('invalid');
     }
 
     /**

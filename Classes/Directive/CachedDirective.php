@@ -28,8 +28,7 @@ class CachedDirective extends SchemaDirectiveVisitor
         $resolve = $field->resolveFn ?? [DefaultFieldResolver::class, 'resolve'];
 
         $field->resolveFn = function ($root, $variables, $context, ResolveInfo $resolveInfo) use ($resolve) {
-            $path = !empty($resolveInfo->unaliasedPath) ? $resolveInfo->unaliasedPath : $resolveInfo->path;
-            $entryIdentifier = md5(implode('.', $path) . json_encode($variables));
+            $entryIdentifier = md5(implode('.', $resolveInfo->path) . json_encode($variables));
 
             if ($this->cache->has($entryIdentifier)) {
                 return $this->cache->get($entryIdentifier);

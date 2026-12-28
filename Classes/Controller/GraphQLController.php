@@ -231,7 +231,7 @@ class GraphQLController extends ActionController
                     }
                 ));
                 if ($droppedErrors !== []) {
-                    $this->requestLogger->debug('Dropped subfield GraphQL errors under non-null root object', [
+                    $this->requestLogger->info('Dropped subfield GraphQL errors under non-null root object', [
                         'endpoint' => $endpoint,
                         'errors' => $droppedErrors,
                     ]);

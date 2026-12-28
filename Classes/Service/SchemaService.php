@@ -17,6 +17,8 @@ use GraphQL\Language\AST\Node;
 use GraphQL\Language\AST\ObjectTypeDefinitionNode;
 use GraphQL\Language\AST\ScalarTypeDefinitionNode;
 use GraphQL\Language\Parser;
+use GraphQL\Language\VisitorRemoveNode;
+use GraphQL\Type\Definition\Argument;
 use GraphQL\Type\Definition\Directive;
 use GraphQL\Type\Definition\EnumValueDefinition;
 use GraphQL\Type\Definition\FieldDefinition;
@@ -248,7 +250,6 @@ class SchemaService
                 $assumeValidSDL = true; // already validated when first cached
             } else {
                 $document = Parser::parse(ConcatenateTypeDefs::invoke($options['typeDefs']), ['noLocation' => true]);
-                $this->schemaCache->set($cacheIdentifier, $document);
                 $assumeValidSDL = false;
             }
 
@@ -276,6 +277,10 @@ class SchemaService
                 if (! empty($options['schemaDirectives'])) {
                     SchemaDirectiveVisitor::visitSchemaDirectives($schema, $options['schemaDirectives']);
                 }
+            }
+
+            if (!$assumeValidSDL) {
+                $this->schemaCache->set($cacheIdentifier, $document);
             }
         }
 
@@ -596,11 +601,20 @@ class SchemaService
                                 continue;
                             }
                             $visitor = $instantiateVisitor($directiveName, $directiveNode, $proxyObject);
-                            $visitor->visitObject($proxyObject);
+                            $visited = $visitor->visitObject($proxyObject);
+                            if ($visited === false || $visited instanceof VisitorRemoveNode) {
+                                return [];
+                            }
+                            if ($visited instanceof ObjectType && $visited !== $proxyObject) {
+                                $proxyObject = $visited;
+                                $fieldDefs = $proxyObject->getFields();
+                            }
                         }
                     }
 
-                    foreach ($fieldDefs as $fieldDef) {
+                    foreach (array_keys($fieldDefs) as $fieldName) {
+                        $fieldDef = $fieldDefs[$fieldName];
+                        $removed = false;
                         $fieldAstDirectives = $fieldDef->astNode?->directives;
                         if ($fieldAstDirectives !== null) {
                             foreach ($fieldAstDirectives as $directiveNode) {
@@ -609,25 +623,50 @@ class SchemaService
                                     continue;
                                 }
                                 $visitor = $instantiateVisitor($directiveName, $directiveNode, $fieldDef);
-                                $visitor->visitFieldDefinition($fieldDef, ['objectType' => $proxyObject]);
+                                $visited = $visitor->visitFieldDefinition($fieldDef, ['objectType' => $proxyObject]);
+                                if ($visited === false || $visited instanceof VisitorRemoveNode) {
+                                    unset($fieldDefs[$fieldName]);
+                                    $removed = true;
+                                    break;
+                                }
+                                if ($visited instanceof FieldDefinition) {
+                                    $fieldDef = $visited;
+                                    $fieldDefs[$fieldName] = $visited;
+                                }
                             }
                         }
 
+                        if ($removed) {
+                            continue;
+                        }
+
                         if ($fieldDef->args !== []) {
+                            $updatedArgs = [];
                             foreach ($fieldDef->args as $arg) {
+                                $argRemoved = false;
                                 $argAstDirectives = $arg->astNode?->directives;
-                                if ($argAstDirectives === null) {
-                                    continue;
-                                }
-                                foreach ($argAstDirectives as $directiveNode) {
-                                    $directiveName = $directiveNode->name->value;
-                                    if (!isset($schemaDirectives[$directiveName]) || !$capabilities[$directiveName]['visitArgumentDefinition']) {
-                                        continue;
+                                if ($argAstDirectives !== null) {
+                                    foreach ($argAstDirectives as $directiveNode) {
+                                        $directiveName = $directiveNode->name->value;
+                                        if (!isset($schemaDirectives[$directiveName]) || !$capabilities[$directiveName]['visitArgumentDefinition']) {
+                                            continue;
+                                        }
+                                        $visitor = $instantiateVisitor($directiveName, $directiveNode, $arg);
+                                        $visited = $visitor->visitArgumentDefinition($arg, ['field' => $fieldDef, 'objectType' => $proxyObject]);
+                                        if ($visited === false || $visited instanceof VisitorRemoveNode) {
+                                            $argRemoved = true;
+                                            break;
+                                        }
+                                        if ($visited instanceof Argument) {
+                                            $arg = $visited;
+                                        }
                                     }
-                                    $visitor = $instantiateVisitor($directiveName, $directiveNode, $arg);
-                                    $visitor->visitArgumentDefinition($arg, ['field' => $fieldDef, 'objectType' => $proxyObject]);
+                                }
+                                if (!$argRemoved) {
+                                    $updatedArgs[] = $arg;
                                 }
                             }
+                            $fieldDef->args = $updatedArgs;
                         }
                     }
 
@@ -645,7 +684,8 @@ class SchemaService
                 ): array {
                     $fieldConfigs = is_callable($originalFieldsThunk) ? $originalFieldsThunk() : $originalFieldsThunk;
                     $proxyInput = null;
-                    foreach ($fieldConfigs as $fieldName => $fieldConfig) {
+                    foreach (array_keys($fieldConfigs) as $fieldName) {
+                        $fieldConfig = $fieldConfigs[$fieldName];
                         $astDirectives = $fieldConfig instanceof InputObjectField
                             ? $fieldConfig->astNode?->directives
                             : ($fieldConfig['astNode']->directives ?? null);
@@ -668,26 +708,49 @@ class SchemaService
                                 'astNode' => $typeDefNode,
                             ]);
                             $visitor = $instantiateVisitor($directiveName, $directiveNode, $fieldConfig);
-                            $visitor->visitInputFieldDefinition($fieldConfig, ['objectType' => $proxyInput]);
+                            $visited = $visitor->visitInputFieldDefinition($fieldConfig, ['objectType' => $proxyInput]);
+                            if ($visited === false || $visited instanceof VisitorRemoveNode) {
+                                unset($fieldConfigs[$fieldName]);
+                                break;
+                            }
+                            if ($visited instanceof InputObjectField) {
+                                $fieldConfig = $visited;
+                                $fieldConfigs[$fieldName] = $visited;
+                            }
                         }
                     }
 
                     return $fieldConfigs;
                 };
             } elseif ($typeDefNode instanceof EnumTypeDefinitionNode && isset($typeConfig['values']) && is_array($typeConfig['values'])) {
-                foreach ($typeConfig['values'] as $valueName => $valueConfig) {
+                foreach (array_keys($typeConfig['values']) as $valueName) {
+                    $valueConfig = $typeConfig['values'][$valueName];
                     $astDirectives = $valueConfig['astNode']->directives ?? null;
                     if ($astDirectives === null) {
                         continue;
                     }
+                    $enumValueDef = null;
                     foreach ($astDirectives as $directiveNode) {
                         $directiveName = $directiveNode->name->value;
                         if (!isset($schemaDirectives[$directiveName]) || !$capabilities[$directiveName]['visitEnumValue']) {
                             continue;
                         }
-                        $enumValueDef = new EnumValueDefinition(['name' => $valueName] + $valueConfig);
+                        $enumValueDef ??= new EnumValueDefinition(['name' => $valueName] + $valueConfig);
                         $visitor = $instantiateVisitor($directiveName, $directiveNode, $enumValueDef);
-                        $visitor->visitEnumValue($enumValueDef, ['enumType' => $typeName]);
+                        $visited = $visitor->visitEnumValue($enumValueDef, ['enumType' => $typeName]);
+                        if ($visited === false || $visited instanceof VisitorRemoveNode) {
+                            unset($typeConfig['values'][$valueName]);
+                            break;
+                        }
+                        if ($visited instanceof EnumValueDefinition) {
+                            $enumValueDef = $visited;
+                            $typeConfig['values'][$valueName] = [
+                                'value' => $visited->value,
+                                'description' => $visited->description,
+                                'deprecationReason' => $visited->deprecationReason,
+                                'astNode' => $visited->astNode,
+                            ];
+                        }
                     }
                 }
             }
