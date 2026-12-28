@@ -434,6 +434,7 @@ class SchemaServiceTest extends UnitTestCase
 
         $sdl = <<<'GRAPHQL'
             directive @map(mapped: String = "DEFAULT_MAPPED") on ENUM_VALUE
+            directive @uses(e: E) on FIELD_DEFINITION
 
             enum E {
                 A @map
