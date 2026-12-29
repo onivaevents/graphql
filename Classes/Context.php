@@ -5,11 +5,11 @@ declare(strict_types=1);
 namespace Oniva\GraphQL;
 
 use Neos\Flow\Mvc\Controller\ControllerContext;
-use Neos\Flow\Mvc\RequestInterface;
+use Neos\Flow\Mvc\ActionRequest;
 
 class Context
 {
-    /** @var RequestInterface */
+    /** @var ActionRequest */
     protected $request;
 
     public function __construct(ControllerContext $controllerContext)
@@ -17,7 +17,7 @@ class Context
         $this->request = $controllerContext->getRequest()->getMainRequest();
     }
 
-    public function getRequest(): RequestInterface
+    public function getRequest(): ActionRequest
     {
         return $this->request;
     }
